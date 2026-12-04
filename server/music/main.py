@@ -38,11 +38,11 @@ DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
 ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
 KEYS = []
-for _k in os.environ.get("ACCESS_KEY", "").split(","):
+for _k in os.environ.get("ACCESS_KEY", os.environ.get("MUSIC_API_PASSWORD", "")).split(","):
     _k = _k.strip()
     if _k and _k not in KEYS:
         KEYS.append(_k)
-if not KEYS:
+if not KEYS or any(len(k)<24 for k in KEYS):
     raise SystemExit("请先设置环境变量 ACCESS_KEY")
 
 # 用来给播放地址签名的服务器密钥（只由你的 ACCESS_KEY 派生，不对外暴露）
@@ -268,6 +268,7 @@ async def login_job(u):
             save_cred(u, cred)
         await open_client(u, cred)
         u.login_state = "connected"
+        u.login_qr = ""
     except asyncio.CancelledError:
         u.login_state = "idle"
         raise
@@ -281,6 +282,7 @@ async def login_start(u: User = Depends(auth)):
     throttle(u.uid, "ls", 5, 600)
     if u.login_task and not u.login_task.done():
         u.login_task.cancel()
+        await asyncio.gather(u.login_task, return_exceptions=True)
     u.login_state, u.login_qr, u.login_err = "starting", "", ""
     u.login_task = asyncio.create_task(login_job(u))
     for _ in range(60):
@@ -294,7 +296,7 @@ async def login_start(u: User = Depends(auth)):
 
 @app.get("/api/music/login/status")
 async def login_status(u: User = Depends(auth)):
-    state = "connected" if u.client is not None and u.login_state != "waiting" else u.login_state
+    state = u.login_state
     return {"state": state, "error": u.login_err}
 
 
@@ -302,6 +304,7 @@ async def login_status(u: User = Depends(auth)):
 async def logout(u: User = Depends(auth)):
     if u.login_task and not u.login_task.done():
         u.login_task.cancel()
+        await asyncio.gather(u.login_task, return_exceptions=True)
     await close_client(u)
     u.cred = None
     u.login_state = "idle"
@@ -499,3 +502,112 @@ async def stream(token: str, request: Request):
         return StreamingResponse(gen(), status_code=r.status_code, headers=out, media_type=ct)
     URL_CACHE.pop(token, None)
     raise HTTPException(502, last)
+
+# Rabbit Float compatibility and private test console.
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from urllib.parse import urlsplit
+
+basic = HTTPBasic()
+def rabbit_auth(credentials: HTTPBasicCredentials = Depends(basic)):
+    if credentials.username != "music":
+        raise HTTPException(401, "bad access key", headers={"WWW-Authenticate": "Basic"})
+    return auth(credentials.password)
+
+def ok(data=None):
+    return {"code": 200, "msg": "success", "data": data}
+
+def go_track(s):
+    return {"source":"qq","id":s["mid"],"name":s["title"],"artist":s["artist"],"album":s["album"],"cover":s["art"],"duration":s["duration"],"extra":{"media_mid":s["mediaMid"],"song_type":str(s["type"]),"song_id":str(s["id"])}}
+
+@app.get("/api/v1/system/qq/status")
+async def rabbit_status(u: User = Depends(rabbit_auth)):
+    return ok({"configured":u.client is not None})
+
+@app.post("/api/v1/system/qq/logout")
+async def rabbit_logout(u: User = Depends(rabbit_auth)):
+    await logout(u)
+    return ok()
+
+@app.post("/api/v1/system/qr_login/qq")
+async def rabbit_login(u: User = Depends(rabbit_auth)):
+    result=await login_start(u)
+    return ok({"key":u.uid,"image_url":result["qr"],"expires_at":int(time.time())+180})
+
+@app.get("/api/v1/system/qr_login/qq")
+async def rabbit_poll(key: str, u: User = Depends(rabbit_auth)):
+    if not hmac.compare_digest(key,u.uid):
+        raise HTTPException(400,"invalid login key")
+    state=await login_status(u)
+    return ok({"status":{"connected":"success","error":"failed"}.get(state["state"],"waiting"),"extra":{"cookie_saved":"true" if state["state"]=="connected" else "false"}})
+
+@app.get("/api/v1/music/search")
+async def rabbit_search(q: str, type: str="song", sources: str="qq", u: User = Depends(rabbit_auth)):
+    if type!="song" or sources!="qq":
+        raise HTTPException(400,"only QQ song search supported")
+    result=await search(q[:120],1,20,u)
+    return ok({"type":"song","songs":[go_track(s) for s in result["songs"]]})
+
+@app.get("/api/v1/playlist/user")
+async def rabbit_lists(source: str="qq", page: int=1, limit: int=30, u: User = Depends(rabbit_auth)):
+    result=await playlists(u)
+    rows=result["playlists"]
+    return ok({"source":"qq","page":page,"limit":limit,"playlists":[{"id":str(p["id"]),"name":p["title"],"cover":p["cover"],"track_count":p["songnum"]} for p in rows[max(0,page-1)*limit: max(0,page)*limit]]})
+
+@app.get("/api/v1/playlist/detail")
+async def rabbit_playlist(id: str, source: str="qq", u: User = Depends(rabbit_auth)):
+    # The original backend exposes numeric created playlist IDs; do not invent favorites.
+    if not id.isdecimal():
+        raise HTTPException(404,"此版本暂不支持该歌单类型")
+    rows=[]
+    for page in range(1,51):
+        result=await playlist(int(id),page,100,u)
+        rows.extend(go_track(s) for s in result["songs"])
+        if not result["hasMore"]: break
+    return ok(rows)
+
+@app.get("/api/v1/music/url")
+async def rabbit_url(id: str, source: str="qq", quality: str="standard", extra: str="{}", u: User = Depends(rabbit_auth)):
+    try:
+        meta=json.loads(extra)
+        if not isinstance(meta,dict): meta={}
+        typ=int(meta.get("song_type",0))
+    except (ValueError,TypeError):
+        meta={}; typ=0
+    url, actual=await upstream_url(u,id,meta.get("media_mid") or None,typ)
+    direct=variants(url)[0]
+    parsed=urlsplit(direct)
+    if parsed.scheme!="https" or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(502,"invalid audio URL")
+    return ok({"url":direct,"quality":"standard","ext":"mp3" if "MP3" in actual else "m4a"})
+
+@app.get("/api/v1/music/lyric")
+async def rabbit_lyric(id: str, source: str="qq", u: User = Depends(rabbit_auth)):
+    result=await lyric(id,u)
+    return ok({"lyric":result["lrc"],"translated_lyric":result["trans"]})
+
+@app.exception_handler(Exception)
+async def safe_error(request: Request, exc: Exception):
+    # Expose the stage and exception class, never account credentials or signed URLs.
+    status=getattr(getattr(exc,"response",None),"status_code",None)
+    return JSONResponse(status_code=502,content={"code":502,"msg":request.url.path+" · "+type(exc).__name__+(" · upstream HTTP "+str(status) if isinstance(status,int) else "")})
+
+@app.get("/play-test",response_class=HTMLResponse)
+async def rabbit_test(u: User = Depends(rabbit_auth)):
+    return """<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Rabbit QQ Python 测试台</title><style>body{font:16px system-ui;max-width:720px;margin:auto;padding:20px}section{border:1px solid #ccc;border-radius:12px;padding:15px;margin:12px 0}button,input{font:inherit;padding:9px;margin:4px}button{background:#169b62;color:white;border:0;border-radius:6px}img{width:220px}audio{width:100%}li{margin:6px 0}pre{white-space:pre-wrap}</style><h1>QQ 音乐 · Python 实验版</h1><section><button id="login">扫码登录</button><button id="status">检查登录</button><img id="qr" hidden><pre id="info"></pre></section><section><input id="q" value="RIIZE Insomnia"><button id="search">搜索</button><button id="lists">读取歌单</button><pre id="msg"></pre><ul id="rows"></ul></section><section><audio id="audio" controls></audio><pre id="playmsg"></pre></section><script>
+const $=id=>document.getElementById(id);let seq=0;
+async function req(path,method='GET'){const r=await fetch('/api/v1'+path,{method,cache:'no-store',credentials:'same-origin'});const d=await r.json().catch(()=>({}));if(!r.ok||d.code!==200)throw Error('HTTP '+r.status+' · '+(d.msg||d.detail||'unknown'));return d.data;}
+$('status').onclick=async()=>{try{$('info').textContent=(await req('/system/qq/status')).configured?'凭证已加载':'尚未登录';}catch(e){$('info').textContent=e.message;}};
+$('login').onclick=async()=>{const n=++seq;try{const d=await req('/system/qr_login/qq','POST');$('qr').src=d.image_url;$('qr').hidden=false;for(let i=0;i<90&&n===seq;i++){await new Promise(r=>setTimeout(r,2000));const v=await req('/system/qr_login/qq?'+new URLSearchParams({key:d.key}));$('info').textContent=v.status;if(v.status==='success'||v.status==='failed')break;}}catch(e){$('info').textContent=e.message;}finally{$('qr').hidden=true;$('qr').removeAttribute('src');}};
+function rows(items,fn){$('rows').replaceChildren();for(const s of items||[]){const li=document.createElement('li'),b=document.createElement('button');b.textContent=(s.name||s.id)+(s.artist?' · '+s.artist:'');b.onclick=()=>fn(s);li.append(b);$('rows').append(li);}$('msg').textContent='返回 '+(items||[]).length+' 项';}
+async function play(s){try{const d=await req('/music/url?'+new URLSearchParams({id:s.id,source:'qq',extra:JSON.stringify(s.extra||{})}));$('audio').src=d.url;$('playmsg').textContent='已获取音源';await $('audio').play();}catch(e){$('playmsg').textContent=e.message;}}
+$('search').onclick=async()=>{try{rows((await req('/music/search?'+new URLSearchParams({q:$('q').value,sources:'qq',type:'song'}))).songs,play);}catch(e){$('msg').textContent=e.message;}};
+$('lists').onclick=async()=>{try{rows((await req('/playlist/user')).playlists,async p=>{try{rows(await req('/playlist/detail?'+new URLSearchParams({id:p.id})),play);}catch(e){$('msg').textContent=e.message;}});}catch(e){$('msg').textContent=e.message;}};
+</script></html>"""
+
+@app.middleware("http")
+async def private_headers(request: Request, call_next):
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["Referrer-Policy"]="no-referrer"
+    return response
