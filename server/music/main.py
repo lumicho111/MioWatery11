@@ -258,14 +258,19 @@ async def status(u: User = Depends(auth)):
 
 # ---------------------------------------------------------------- 扫码登录
 async def login_job(u):
+    stage = "初始化客户端"
     try:
         async with Client(device_path=u.device) as c:
             sess = QRCodeLoginSession(c.login, QRLoginType.MOBILE, timeout_seconds=180)
+            stage = "获取二维码"
             qr = await sess.get_qrcode()
             u.login_qr = "data:image/png;base64," + base64.b64encode(qr.data).decode()
             u.login_state = "waiting"
+            stage = "等待扫码及换取凭证"
             cred = await sess.wait_qrcode_login()
+            stage = "保存凭证"
             save_cred(u, cred)
+        stage = "打开已登录客户端"
         await open_client(u, cred)
         u.login_state = "connected"
         u.login_qr = ""
@@ -274,7 +279,15 @@ async def login_job(u):
         raise
     except Exception as e:
         u.login_state = "error"
-        u.login_err = type(e).__name__
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        code = getattr(e, "code", None)
+        u.login_err = stage + " · " + type(e).__name__
+        if isinstance(status, int):
+            u.login_err += " · HTTP " + str(status)
+        if isinstance(code, int):
+            u.login_err += " · QQ code " + str(code)
+        print("QR login failed:", u.login_err, flush=True)
+        u.login_qr = ""
 
 
 @app.post("/api/music/login/start")
@@ -539,7 +552,7 @@ async def rabbit_poll(key: str, u: User = Depends(rabbit_auth)):
     if not hmac.compare_digest(key,u.uid):
         raise HTTPException(400,"invalid login key")
     state=await login_status(u)
-    return ok({"status":{"connected":"success","error":"failed"}.get(state["state"],"waiting"),"extra":{"cookie_saved":"true" if state["state"]=="connected" else "false"}})
+    return ok({"status":{"connected":"success","error":"failed"}.get(state["state"],"waiting"),"error":state["error"],"extra":{"cookie_saved":"true" if state["state"]=="connected" else "false"}})
 
 @app.get("/api/v1/music/search")
 async def rabbit_search(q: str, type: str="song", sources: str="qq", u: User = Depends(rabbit_auth)):
@@ -604,7 +617,7 @@ async def rabbit_test(u: User = Depends(rabbit_auth)):
 const $=id=>document.getElementById(id);let seq=0, selected=null, generation=0, activeMode='direct';
 async function req(path,method='GET'){const r=await fetch('/api/v1'+path,{method,cache:'no-store',credentials:'same-origin'});const d=await r.json().catch(()=>({}));if(!r.ok||d.code!==200)throw Error('HTTP '+r.status+' · '+(d.msg||d.detail||'unknown'));return d.data;}
 $('status').onclick=async()=>{try{$('info').textContent=(await req('/system/qq/status')).configured?'凭证已加载':'尚未登录';}catch(e){$('info').textContent=e.message;}};
-$('login').onclick=async()=>{const n=++seq;try{const d=await req('/system/qr_login/qq','POST');$('qr').src=d.image_url;$('qr').hidden=false;for(let i=0;i<90&&n===seq;i++){await new Promise(r=>setTimeout(r,2000));const v=await req('/system/qr_login/qq?'+new URLSearchParams({key:d.key}));$('info').textContent=v.status;if(v.status==='success'||v.status==='failed')break;}}catch(e){$('info').textContent=e.message;}finally{$('qr').hidden=true;$('qr').removeAttribute('src');}};
+$('login').onclick=async()=>{const n=++seq;try{const d=await req('/system/qr_login/qq','POST');$('qr').src=d.image_url;$('qr').hidden=false;for(let i=0;i<90&&n===seq;i++){await new Promise(r=>setTimeout(r,2000));const v=await req('/system/qr_login/qq?'+new URLSearchParams({key:d.key}));$('info').textContent=v.status+(v.error?' · '+v.error:'');if(v.status==='success'||v.status==='failed')break;}}catch(e){$('info').textContent=e.message;}finally{$('qr').hidden=true;$('qr').removeAttribute('src');}};
 function rows(items,fn){$('rows').replaceChildren();for(const s of items||[]){const li=document.createElement('li'),b=document.createElement('button');b.textContent=(s.name||s.id)+(s.artist?' · '+s.artist:'');b.onclick=()=>fn(s);li.append(b);$('rows').append(li);}$('msg').textContent='返回 '+(items||[]).length+' 项';}
 function report(mode,msg){$(mode+'Result').textContent=(mode==='direct'?'直链：':'转发：')+msg;$('playmsg').textContent=msg;}
 async function play(s){selected=s;$('selected').textContent=s.name+' · '+(s.artist||'');$('direct').disabled=false;$('relay').disabled=false;$('directResult').textContent='直链：未测试';$('relayResult').textContent='转发：未测试';await runPlay('direct');}
